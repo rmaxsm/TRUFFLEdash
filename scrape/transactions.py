@@ -28,8 +28,9 @@ filter is supposed to already exclude this category): "Activated",
 
 Dead-cap charges ("{Player} Dead Cap" - a synthetic salary-cap-charge entry
 for a player no longer on the actual roster) get their own TxnType
-(DEAD_CAP_ADD/DEAD_CAP_DROP) rather than being folded into SIGN/DROP, since
-they don't represent a real roster move. Two CBS renderings exist:
+(DEAD_CAP_ADD/DEAD_CAP_DROP, or DEAD_CAP_TRADE when the charge itself is
+traded - "Traded from {team}") rather than being folded into SIGN/DROP/
+TRADE_PLAYER, since they don't represent a real roster move. Two CBS renderings exist:
   - with a player link (2022+ observed): Pos/NFL are shown right on the page
     (e.g. "Brian Robinson Dead Cap RB • SF").
   - bare text, no link at all (2020 observed): CBS shows only "{Player} Dead
@@ -265,10 +266,12 @@ def _parse_pick_segment(segment, season: int, page_lookup: dict, global_lookup: 
     }
 
 
-def _try_parse_dead_cap_segment(segment, link, season: int, ids_lookup: dict, salary_lookup: dict):
+def _try_parse_dead_cap_segment(segment, link, season: int, ids_lookup: dict, salary_lookup: dict,
+                                 page_lookup: dict, global_lookup: dict):
     """Returns a parsed record dict if this segment is a dead-cap charge, or
     None if it's not (so the caller falls through to normal player/pick
     parsing) - see module docstring for the two CBS renderings."""
+    counterparty = None  # only set for a traded dead-cap charge
     if link is not None:
         m = DEAD_CAP_LINK_RE.match(link.get_text(strip=True))
         if not m:
@@ -282,8 +285,13 @@ def _try_parse_dead_cap_segment(segment, link, season: int, ids_lookup: dict, sa
             # dash-prefixed text, same rendering as a normal non-commish
             # sign/drop) - see _parse_player_segment's identical fallback.
             verb = _normalize_ws("".join(n for n in segment if isinstance(n, str))).lstrip("-").strip()
-        if verb not in ("Added", "Dropped"):
+        traded_match = TRADED_FROM_RE.match(verb)
+        if verb not in ("Added", "Dropped") and not traded_match:
             raise ValueError(f"Dead Cap row for {real_name!r} has unexpected action text: {verb!r}")
+        if traded_match:
+            counterparty = _resolve_team(
+                traded_match.group(1).strip(), page_lookup, global_lookup, context=verb
+            )
         pos_team = _find_tag(segment, "span", "playerPositionAndTeam")
         pos, nfl = _split_pos_nfl(pos_team.get_text(strip=True))
     else:
@@ -308,8 +316,19 @@ def _try_parse_dead_cap_segment(segment, link, season: int, ids_lookup: dict, sa
             pos, nfl = "", ""
 
     display_name = f"{real_name} Dead Cap"
+    if verb == "Added":
+        txn_type = "DEAD_CAP_ADD"
+    elif verb == "Dropped":
+        txn_type = "DEAD_CAP_DROP"
+    else:
+        # A dead-cap charge changing hands as one leg of a trade ("Traded
+        # from {team}") - a real asset transfer between two teams, so it
+        # carries a CounterpartyTeam and is grouped into the trade's
+        # TransactionID like TRADE_PLAYER/TRADE_PICK, but kept as its own
+        # TxnType (not TRADE_PLAYER) so it isn't mistaken for a real player.
+        txn_type = "DEAD_CAP_TRADE"
     return {
-        "TxnType": "DEAD_CAP_ADD" if verb == "Added" else "DEAD_CAP_DROP",
+        "TxnType": txn_type,
         "AssetType": "PLAYER",
         "Player": display_name,
         "PlPosName": real_name,
@@ -317,7 +336,7 @@ def _try_parse_dead_cap_segment(segment, link, season: int, ids_lookup: dict, sa
         "Pos": pos,
         "NFL": nfl,
         "Amount": salary_lookup.get((season, display_name)),
-        "CounterpartyTeam": None,
+        "CounterpartyTeam": counterparty if txn_type == "DEAD_CAP_TRADE" else None,
         "DraftPickSeason": None, "DraftPickRound": None,
         "DraftPickOriginalOwner": None, "DraftPickOverall": None,
     }
@@ -397,7 +416,8 @@ def _parse_row(row, league: str, season: int, teamnum_lookup: dict, page_lookup:
     for segment in _split_into_segments(players_cell):
         link = _find_tag(segment, "a", "playerLink")
 
-        parsed = _try_parse_dead_cap_segment(segment, link, season, ids_lookup, salary_lookup)
+        parsed = _try_parse_dead_cap_segment(segment, link, season, ids_lookup, salary_lookup,
+                                              page_lookup, global_lookup)
         if parsed is None:
             parsed = (
                 _parse_player_segment(segment, page_lookup, global_lookup) if link is not None
@@ -408,7 +428,7 @@ def _parse_row(row, league: str, season: int, teamnum_lookup: dict, page_lookup:
             continue
         parsed.update({
             "RowID": row_id,
-            "TransactionID": ts_prefix if parsed["TxnType"] in ("TRADE_PLAYER", "TRADE_PICK") else row_id,
+            "TransactionID": ts_prefix if parsed["TxnType"] in ("TRADE_PLAYER", "TRADE_PICK", "DEAD_CAP_TRADE") else row_id,
             "League": league, "Season": season, "TrfTm": team_abbrev,
             "EffectiveWeek": effective_week, "TxnDateTime": txn_dt,
         })
